@@ -335,24 +335,54 @@ export function cullTranslucentContactFaces(entries, options = {}) {
   const isCutout = options.isCutoutContactBlock ?? defaultIsCutoutContactBlock
   const isOpaque = options.isOpaqueContactBlock ?? defaultIsOpaqueContactBlock
   const sampleOpaque = options.textureAtlas ? createOpaqueContactSampler(options.textureAtlas) : null
+  const isTarget = (blockId) => isTranslucent(blockId) || (Boolean(sampleOpaque) && isCutout(blockId))
 
-  // 空间桶分组：按边界平面和相邻格子进行 O(N) 空间划分
+  // Pass 1：仅对透明 / 镂空目标面建空间桶，并登记需要对照的相邻格子坐标。
+  // 99%+ 纯不透明面不参与被裁切，跳过全局 Map/Set 分配以避免大图 OOM。
   const buckets = new Map()
-  const candidateIndices = new Set()
-  const faceInfos = new Map()
+  const activeCells = new Set()
 
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index]
+    if (!isTarget(entry.blockId)) continue
     const info = getContactFaceInfo(entry)
     if (!info) continue
 
-    faceInfos.set(index, info)
-    candidateIndices.add(index)
-
-    if (!buckets.has(info.bucketKey)) {
-      buckets.set(info.bucketKey, { sideA: [], sideB: [] })
+    let bucket = buckets.get(info.bucketKey)
+    if (!bucket) {
+      bucket = { sideA: [], sideB: [] }
+      buckets.set(info.bucketKey, bucket)
     }
+    if (info.side > 0) {
+      bucket.sideA.push({ index, entry, info })
+    } else {
+      bucket.sideB.push({ index, entry, info })
+    }
+
+    const pos = entry.position
+    activeCells.add(`${pos[0]},${pos[1]},${pos[2]}`)
+    const neighbor = [pos[0], pos[1], pos[2]]
+    neighbor[info.axisIndex] += info.nSign
+    activeCells.add(`${neighbor[0]},${neighbor[1]},${neighbor[2]}`)
+  }
+
+  if (buckets.size === 0) {
+    return entries.slice()
+  }
+
+  // Pass 2：仅收集落在 activeCells 内的非目标遮挡邻面作为 clipper
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]
+    if (isTarget(entry.blockId)) continue
+    const pos = entry.position
+    if (!pos || !Array.isArray(pos) || pos.length !== 3) continue
+    if (!activeCells.has(`${pos[0]},${pos[1]},${pos[2]}`)) continue
+
+    const info = getContactFaceInfo(entry)
+    if (!info) continue
     const bucket = buckets.get(info.bucketKey)
+    if (!bucket) continue
+
     if (info.side > 0) {
       bucket.sideA.push({ index, entry, info })
     } else {
@@ -360,8 +390,9 @@ export function cullTranslucentContactFaces(entries, options = {}) {
     }
   }
 
+  activeCells.clear()
+
   const replacements = new Map()
-  const processedCandidates = new Set()
 
   for (const bucket of buckets.values()) {
     // 只有当相邻格边界两侧均有反向面时才需要做接触面裁切判定
@@ -369,19 +400,12 @@ export function cullTranslucentContactFaces(entries, options = {}) {
 
     const processSide = (myItems, otherItems) => {
       for (const item of myItems) {
-        processedCandidates.add(item.index)
-        const resultEntries = []
-        replacements.set(item.index, resultEntries)
         const myTranslucent = isTranslucent(item.entry.blockId)
         // 镂空接触面必须有实际图集才裁切，不能靠名称删除整面。
-        const myCutout = sampleOpaque && isCutout(item.entry.blockId)
+        const myCutout = Boolean(sampleOpaque) && isCutout(item.entry.blockId)
 
-        // 普通不透明方块（如石头）的面保留可编辑语义，不在此做几何裁切。
-        // 栏杆/铜格栅的内部接触面与玻璃一样会形成共面自遮挡，需要按实际覆盖裁去。
-        if (!myTranslucent && !myCutout) {
-          resultEntries.push(item.entry)
-          continue
-        }
+        // 普通不透明方块（如石头）的面保留可编辑语义，不做几何裁切也不进 replacements
+        if (!myTranslucent && !myCutout) continue
 
         // 收集所有有效遮挡片（clippers）：
         // 1. 同种透明方块相邻接触：双方均删除重叠区域
@@ -406,10 +430,10 @@ export function cullTranslucentContactFaces(entries, options = {}) {
           }
         }
 
-        if (clippers.length === 0) {
-          resultEntries.push(item.entry)
-          continue
-        }
+        if (clippers.length === 0) continue
+
+        const resultEntries = []
+        replacements.set(item.index, resultEntries)
 
         // 对接触面的轴对齐矩形依次做差集
         const remainingRects = subtractRectangles(item.info.rect, clippers)
@@ -427,13 +451,18 @@ export function cullTranslucentContactFaces(entries, options = {}) {
     processSide(bucket.sideB, bucket.sideA)
   }
 
+  if (replacements.size === 0) {
+    return entries.slice()
+  }
+
   // 将所有未参与裁切判定的 entry（非边界面、单侧悬空面、植物、实体等）原样保序保留
   const finalEntries = []
   for (let index = 0; index < entries.length; index++) {
-    if (!processedCandidates.has(index)) {
+    const replaced = replacements.get(index)
+    if (replaced === undefined) {
       finalEntries.push(entries[index])
     } else {
-      finalEntries.push(...replacements.get(index))
+      finalEntries.push(...replaced)
     }
   }
 

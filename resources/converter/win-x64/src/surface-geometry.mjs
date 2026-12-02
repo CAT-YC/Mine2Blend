@@ -31,15 +31,17 @@ function mappedUV(target,source) {
  return target.vertices().map(v=>points.get(key(position(v)))??uv(v))
 }
 
-export function cleanSurfaces(entries) {
- const valid=entries.filter(entry=>normal(entry.quad))
+function mergeCellGroups(validEntries, out, includeGeometryKeyPrefix) {
  const groups=new Map()
- valid.forEach((entry,index)=>{
-  if(!entry.position)return
-  const geometry=entry.quad.vertices().map(v=>key(position(v))).sort().join(';')
-  const groupKey=[entry.section,entry.blockId,entry.position.join(','),geometry].join('|')
-  if(!groups.has(groupKey))groups.set(groupKey,[])
-  groups.get(groupKey).push({entry,index,n:normal(entry.quad)})
+ validEntries.forEach((item,index)=>{
+  if(!item.entry.position)return
+  const geometry=item.entry.quad.vertices().map(v=>key(position(v))).sort().join(';')
+  const groupKey=includeGeometryKeyPrefix
+   ?[item.entry.section,item.entry.blockId,item.entry.position.join(','),geometry].join('|')
+   :geometry
+  let list=groups.get(groupKey)
+  if(!list){list=[];groups.set(groupKey,list)}
+  list.push({entry:item.entry,index,n:item.n})
  })
  const removed=new Set()
  for(const group of groups.values()) {
@@ -65,5 +67,113 @@ export function cleanSurfaces(entries) {
     strengthFront:(emission?.m2bLightEmission??0)/15,strengthBack:(backEmission?.m2bLightEmission??0)/15}
   for(const item of group)if(item!==primary)removed.add(item.index)
  }
- return valid.filter((_,i)=>!removed.has(i))
+ for(let i=0;i<validEntries.length;i++){
+  if(!removed.has(i))out.push(validEntries[i].entry)
+ }
+}
+
+function cleanSingleCellEntries(cellEntries, out) {
+ const validEntries=[]
+ let hasEmission=false
+ for(let i=0;i<cellEntries.length;i++){
+  const entry=cellEntries[i]
+  const n=normal(entry.quad)
+  if(!n)continue
+  if(entry.quad.m2bLightEmission>0)hasEmission=true
+  validEntries.push({entry,n})
+ }
+ if(validEntries.length===0)return
+ if(validEntries.length===1&&!hasEmission){
+  out.push(validEntries[0].entry)
+  return
+ }
+ // 快路径：同格内无发光层且无四顶点中心重合（常见方块 6 个外表面），免分配 geometry 字符串
+ if(!hasEmission){
+  let hasDuplicateCenter=false
+  if(validEntries.length>1){
+   const sums=new Set()
+   for(let i=0;i<validEntries.length;i++){
+    const verts=validEntries[i].entry.quad.vertices()
+    let sx=0,sy=0,sz=0
+    for(let k=0;k<verts.length;k++){
+     sx+=verts[k].pos.x;sy+=verts[k].pos.y;sz+=verts[k].pos.z
+    }
+    const sig=`${Math.round(sx*1e4)},${Math.round(sy*1e4)},${Math.round(sz*1e4)}`
+    if(sums.has(sig)){hasDuplicateCenter=true;break}
+    sums.add(sig)
+   }
+  }
+  if(!hasDuplicateCenter){
+   for(let i=0;i<validEntries.length;i++)out.push(validEntries[i].entry)
+   return
+  }
+ }
+ mergeCellGroups(validEntries, out, false)
+}
+
+function cleanSurfacesGlobal(entries) {
+ const validEntries=[]
+ for(let i=0;i<entries.length;i++){
+  const entry=entries[i]
+  const n=normal(entry.quad)
+  if(n)validEntries.push({entry,n})
+ }
+ const out=[]
+ mergeCellGroups(validEntries, out, true)
+ return out
+}
+
+export function cleanSurfaces(entries) {
+ if(entries.length===0)return []
+ // 若输入按 (section, blockId, position) 连续分块，则逐格流式清理，避免千万级全局 Map OOM；
+ // 若存在同格条目被打断的乱序输入，则回退全局分组合并确保语义 100% 一致。
+ const seenCellKeys=new Set()
+ let lastKey=null
+ let contiguous=true
+ for(let i=0;i<entries.length;i++){
+  const entry=entries[i]
+  if(!entry.position)continue
+  const cellKey=`${entry.section}|${entry.blockId}|${entry.position[0]},${entry.position[1]},${entry.position[2]}`
+  if(cellKey!==lastKey){
+   if(seenCellKeys.has(cellKey)){
+    contiguous=false
+    break
+   }
+   seenCellKeys.add(cellKey)
+   lastKey=cellKey
+  }
+ }
+ seenCellKeys.clear()
+ if(!contiguous){
+  return cleanSurfacesGlobal(entries)
+ }
+
+ const out=[]
+ let runKey=null
+ let runEntries=[]
+ for(let i=0;i<entries.length;i++){
+  const entry=entries[i]
+  if(!entry.position){
+   if(runEntries.length>0){
+    cleanSingleCellEntries(runEntries, out)
+    runEntries=[]
+    runKey=null
+   }
+   if(normal(entry.quad))out.push(entry)
+   continue
+  }
+  const cellKey=`${entry.section}|${entry.blockId}|${entry.position[0]},${entry.position[1]},${entry.position[2]}`
+  if(cellKey!==runKey){
+   if(runEntries.length>0){
+    cleanSingleCellEntries(runEntries, out)
+    runEntries=[]
+   }
+   runKey=cellKey
+  }
+  runEntries.push(entry)
+ }
+ if(runEntries.length>0){
+  cleanSingleCellEntries(runEntries, out)
+ }
+ return out
 }

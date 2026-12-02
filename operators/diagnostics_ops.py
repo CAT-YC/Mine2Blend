@@ -23,7 +23,14 @@ class MINE2BLEND_OT_check_converter(bpy.types.Operator):
     def execute(self, context):
         settings = context.scene.mine2blend
         status = converter_bridge.get_converter_status(context)
-        settings.last_error = "" if status.ready else status.message
+        if status.ready:
+            # 仅清除“转换器不可用”本身引起的报错，保留最近一次导入/转换失败诊断上下文
+            if settings.last_error_category == "转换器不可用":
+                settings.last_error = ""
+                settings.last_error_category = ""
+        else:
+            settings.last_error_category = "转换器不可用"
+            settings.last_error = status.message
         settings.last_message = status.message
         self.report({"INFO" if status.ready else "WARNING"}, status.message)
         return {"FINISHED"}

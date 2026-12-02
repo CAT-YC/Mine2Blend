@@ -2,7 +2,7 @@
 
 > 把《我的世界》投影一键导入 Blender 的玩家工具
 
-![version](https://img.shields.io/badge/version-0.5.12%20beta-orange)
+![version](https://img.shields.io/badge/version-0.5.13%20beta-orange)
 ![blender](https://img.shields.io/badge/Blender-4.2%20LTS%2B-f5792a)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d6)
 ![license](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
@@ -11,7 +11,7 @@
 
 插件内置一套离线转换器，**无需手动安装 Node.js、也不依赖任何在线服务或服务器**——选中投影文件即可在本机完成转换并导入。
 
-> ⚠️ 当前为 **0.5.12 内测版**，仅提供 Windows 10 / 11 x64 运行时，欢迎在 Issues 反馈问题。
+> ⚠️ 当前为 **0.5.13 内测版**，仅提供 Windows 10 / 11 x64 运行时，欢迎在 Issues 反馈问题。
 
 ![Mine2Blend 导入演示](assets/demo-import.gif)
 
@@ -216,6 +216,15 @@ Windows x64 完整安装包：[Mine2Blend.zip](https://github.com/CAT-YC/Mine2Bl
 
 - 修复了 Blender 4.5.9 导入含营火的投影时出现的发光表面校验错误。
 - 已在 Blender 4.5.9 LTS 和 5.1.2 验证普通营火与灵魂营火的点燃和熄灭状态。点燃时保留各自的自发光，熄灭时不自发光。
+- 升级后请重启 Blender 并重新导入投影。
+
+下载 Windows x64 完整安装包 Mine2Blend.zip，也可从 [MCBlock 官网](https://mcblock.top/blender) 下载。
+
+## 0.5.13 发布
+
+- 优化超大投影转换内存占用并流式写出 OBJ，超 10 万方块投影自动剔除实心内部不可见面，修复超大建筑导入报错。
+- 修复转换失败后诊断日志缺失及点击“检查”清空上次报错的问题，补充内存不足中文提示。
+- 补充切石机、信标、刷怪笼等非实心方块的邻面遮挡判定，并优化保留同名旧模型时的自动并排避让。
 - 升级后请重启 Blender 并重新导入投影。
 
 下载 Windows x64 完整安装包 Mine2Blend.zip，也可从 [MCBlock 官网](https://mcblock.top/blender) 下载。

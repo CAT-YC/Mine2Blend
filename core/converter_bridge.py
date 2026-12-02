@@ -12,6 +12,43 @@ from . import path_utils
 class ConverterError(Exception):
     """转换器层错误，消息可直接展示给用户。"""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        log_path: str = "",
+        output_dir: str = "",
+        returncode: Optional[int] = None,
+    ):
+        super().__init__(message)
+        self.log_path = log_path
+        self.output_dir = output_dir
+        self.returncode = returncode
+
+
+_OOM_EXIT_CODES = {134, -6, 3221226505}
+_OOM_MARKERS = (
+    "javascript heap out of memory",
+    "allocation failed",
+    "err_string_too_long",
+    "invalid string length",
+)
+
+
+def format_converter_failure(returncode: int, stdout: str = "", stderr: str = "") -> str:
+    """将转换器非零退出码格式化为可读错误提示。"""
+    combined = "\n".join(part for part in (stderr, stdout) if part).strip()
+    lowered = combined.lower()
+    tail = (stderr or stdout or "").strip()[-1000:] or "无日志输出"
+
+    if returncode in _OOM_EXIT_CODES or any(marker in lowered for marker in _OOM_MARKERS):
+        return (
+            "超大投影转换内存不足（OOM），请尝试取消勾选部分「导入内容」或拆分投影后重试，"
+            "详情请复制诊断信息。\n"
+            f"{tail[-400:]}"
+        )
+    return f"转换器退出码 {returncode}：\n{tail}"
+
 
 @dataclass
 class ConverterStatus:
@@ -309,8 +346,12 @@ def run_litematic_converter(
         log_path = ""
 
     if completed.returncode != 0:
-        tail = (stderr or stdout)[-1000:] or "无日志输出"
-        raise ConverterError(f"转换器退出码 {completed.returncode}：\n{tail}")
+        raise ConverterError(
+            format_converter_failure(completed.returncode, stdout, stderr),
+            log_path=log_path,
+            output_dir=output_dir,
+            returncode=completed.returncode,
+        )
 
     metadata = _first_output_metadata(_load_metadata(metadata_path))
     stem = path_utils.safe_stem_from_path(litematic_path)
@@ -321,7 +362,12 @@ def run_litematic_converter(
     if not os.path.isfile(obj_path):
         obj_path = _first_obj_in_dir(output_dir)
     if not obj_path or not os.path.isfile(obj_path):
-        raise ConverterError("转换器没有生成 OBJ 文件，请查看诊断日志")
+        raise ConverterError(
+            "转换器没有生成 OBJ 文件，请查看诊断日志",
+            log_path=log_path,
+            output_dir=output_dir,
+            returncode=completed.returncode,
+        )
 
     return ConverterResult(
         output_dir=str(metadata.get("outputDir") or os.path.dirname(obj_path) or output_dir),

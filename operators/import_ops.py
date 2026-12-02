@@ -150,8 +150,18 @@ class MINE2BLEND_OT_import_litematic(bpy.types.Operator):
             )
             settings.last_conversion_seconds = time.perf_counter() - conversion_start
         except converter_bridge.ConverterError as exc:
+            settings.last_conversion_seconds = time.perf_counter() - conversion_start
             _fail(settings, "转换失败", str(exc))
-            settings.last_log_excerpt = ""
+            output_dir = getattr(exc, "output_dir", "") or ""
+            if output_dir:
+                settings.last_output_dir = output_dir
+            log_path = getattr(exc, "log_path", "") or ""
+            try:
+                addon_key = __package__.split(".operators")[0]
+                excerpt_lines = context.preferences.addons[addon_key].preferences.log_excerpt_lines
+            except Exception:
+                excerpt_lines = 80
+            settings.last_log_excerpt = diagnostics.read_log_excerpt(log_path, excerpt_lines)
             settings.last_progress_step = "转换失败"
             settings.last_total_seconds = time.perf_counter() - total_start
             try:
@@ -224,6 +234,13 @@ class MINE2BLEND_OT_import_litematic(bpy.types.Operator):
             # 占位空物体要跟着一起平移，否则并排第二个建筑时它们会留在第一个建筑那边
             movable = list(import_result.get("objects", []))
             movable.extend(import_result.get("placeholders", []))
+            # 保留同名旧模型时，新旧网格在同一个集合，仍需避让旧网格。
+            # 按整个集合排除会漏掉这些旧对象，使镂空面与邻面重叠渲染。
+            movable_set = set(movable)
+            existing_objects.extend(
+                obj for obj in import_result["collection"].all_objects
+                if obj not in movable_set
+            )
             blender_importer.arrange_beside_existing(movable, existing_objects)
 
         _set_progress(context, "整理诊断信息", 85)
@@ -242,10 +259,14 @@ class MINE2BLEND_OT_import_litematic(bpy.types.Operator):
         settings.last_face_count = diagnostics.metadata_int(metadata, "faceCount") or diagnostics.count_faces(
             imported_objects
         )
-        settings.last_performance_warning = diagnostics.performance_warning(
+        perf_warning = diagnostics.performance_warning(
             settings.last_block_count,
             settings.last_face_count,
         )
+        if metadata.get("autoCulledLargeProjection"):
+            cull_note = "超大投影已自动剔除实心内部面以降低内存与面数。"
+            perf_warning = f"{cull_note} {perf_warning}".strip() if perf_warning else cull_note
+        settings.last_performance_warning = perf_warning
         entity_counts = metadata.get("entityCounts")
         if isinstance(entity_counts, dict) and entity_counts:
             settings.last_entity_summary = " ".join(

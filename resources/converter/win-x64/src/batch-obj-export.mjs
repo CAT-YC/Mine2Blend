@@ -40,6 +40,7 @@ const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const CONVERTER_VERSION = 'spike-0.1.1'
 const RESOURCE_VERSION = 'mcmeta-2026-02-26-copy'
+const DEFAULT_PRESERVE_ADJACENT_FACES_LIMIT = 100000
 const MCMETA_DIR = process.env.MCBLOCK_MCMETA_DIR
   ? path.resolve(process.env.MCBLOCK_MCMETA_DIR)
   : path.resolve(__dirname, '..', 'assets', 'mcmeta')
@@ -61,6 +62,8 @@ const FLUID_BLOCKS = new Set([
 const WATER_TINT_RGB = [0x3f / 255, 0x76 / 255, 0xe4 / 255]
 
 const NON_OPAQUE_KEYWORDS = [
+  'beacon', 'bush', 'eyeblossom', 'leaf_litter', 'resin_clump',
+  'sculk_shrieker', 'spawner', 'vault', 'wither_rose',
   'leaves', 'glass', 'slab', 'stair', 'fence', 'wall', 'pane',
   'door', 'trapdoor', 'gate', 'torch', 'lantern', 'chain', 'candle',
   'flower', 'allium', 'orchid', 'tulip', 'daisy', 'cornflower', 'lily',
@@ -76,7 +79,7 @@ const NON_OPAQUE_KEYWORDS = [
   'snow_layer', 'snow', 'sculk_vein', 'sculk_sensor', 'amethyst_cluster', 'amethyst_bud',
   'pointed_dripstone', 'lightning_rod', 'end_rod', 'iron_bars', 'copper_bars', 'copper_grate',
   'coral', 'sea_pickle', 'turtle_egg', 'frogspawn',
-  'campfire', 'soul_campfire', 'brewing_stand', 'bell', 'grindstone',
+  'campfire', 'soul_campfire', 'brewing_stand', 'bell', 'grindstone', 'stonecutter',
   'ladder', 'scaffolding', 'web', 'cobweb',
   'head', 'skull', 'pot', 'decorated_pot', 'armor_stand',
   'crops', 'wheat', 'carrots', 'potatoes', 'beetroots', 'melon_stem', 'pumpkin_stem',
@@ -1774,7 +1777,13 @@ function buildGeometry(model, resources, options = {}) {
     return propertyCache.get(block)
   }
   const { blockDefinitions, blockModels, atlas, defaultBlockProperties } = resources
-  const preserveAdjacentFaces = Boolean(options.preserveAdjacentFaces)
+  const requestedPreserve = Boolean(options.preserveAdjacentFaces)
+  const preserveLimit = options.preserveAdjacentFacesLimit ?? DEFAULT_PRESERVE_ADJACENT_FACES_LIMIT
+  const autoCulledLargeProjection = requestedPreserve && preserveLimit > 0 && model.totalBlockCount > preserveLimit
+  const preserveAdjacentFaces = requestedPreserve && !autoCulledLargeProjection
+  if (autoCulledLargeProjection) {
+    console.log(`  ℹ 超大投影（${model.totalBlockCount} 方块 > ${preserveLimit}），自动开启实心内部面剔除以降低内存与面数`)
+  }
   const sections = new Set(options.sections ?? ALL_SECTIONS)
   const wantBlocks = sections.has(SECTION_BLOCKS)
   const wantBlockEntities = sections.has(SECTION_BLOCK_ENTITIES)
@@ -1912,9 +1921,16 @@ function buildGeometry(model, resources, options = {}) {
     }
   }
 
+  // 及时释放方块级邻接索引，为后续裁切和写出留出堆空间
+  posIndex.clear()
+  occluded.clear()
+  if (fluidPosIndex !== posIndex) fluidPosIndex.clear()
+
   return {
     quads: cleanSurfaces(options.cullTranslucentOverlap ? cullTranslucentContactFaces(allQuads, { isTranslucentBlock, textureAtlas: atlas.getTextureAtlas() }) : allQuads),
     entityStats,
+    autoCulledLargeProjection,
+    preserveAdjacentFaces,
   }
 }
 
@@ -1947,14 +1963,60 @@ async function prepareAtlas(outputDir, resources) {
 
 // ─── OBJ/MTL 序列化 ────────────────────────────────────
 
-function serializeObjMtl(sectionMap, mtlFileName, emissives) {
-  const objLines = [`# MCBlock Batch OBJ Export`, `mtllib ${mtlFileName}`, '']
+function createBufferedWriter(filePath, flushThreshold = 262144) {
+  const fd = fs.openSync(filePath, 'w')
+  let chunks = []
+  let len = 0
+  return {
+    write(str) {
+      chunks.push(str)
+      len += str.length
+      if (len >= flushThreshold) {
+        fs.writeSync(fd, chunks.join(''), null, 'utf8')
+        chunks = []
+        len = 0
+      }
+    },
+    close() {
+      if (len > 0) {
+        fs.writeSync(fd, chunks.join(''), null, 'utf8')
+        chunks = []
+        len = 0
+      }
+      fs.closeSync(fd)
+    },
+    abort() {
+      chunks = []
+      len = 0
+      try { fs.closeSync(fd) } catch {}
+    },
+  }
+}
+
+function appendFileToFd(srcPath, dstFd, copyBuf) {
+  const srcFd = fs.openSync(srcPath, 'r')
+  try {
+    while (true) {
+      const bytesRead = fs.readSync(srcFd, copyBuf, 0, copyBuf.length, null)
+      if (bytesRead <= 0) break
+      let written = 0
+      while (written < bytesRead) {
+        written += fs.writeSync(dstFd, copyBuf, written, bytesRead - written)
+      }
+    }
+  } finally {
+    fs.closeSync(srcFd)
+  }
+}
+
+function writeObjMtlStreaming(sectionMap, objPath, mtlPath, mtlFileName, emissives) {
   const mtlLines = [`# MCBlock Materials`]
 
   const normalMap = new Map()
   const getNormalIndex = (nx, ny, nz) => {
     const key = `${nx.toFixed(4)},${ny.toFixed(4)},${nz.toFixed(4)}`
-    if (normalMap.has(key)) return normalMap.get(key)
+    const existing = normalMap.get(key)
+    if (existing !== undefined) return existing
     const idx = normalMap.size + 1
     normalMap.set(key, idx)
     return idx
@@ -1989,123 +2051,161 @@ function serializeObjMtl(sectionMap, mtlFileName, emissives) {
   }
 
   const surfaceManifest = { version: 1, surfaces: [] }
-  const allVertices = []
-  const allUVs = []
-  const faceGroups = []
+  const tmpPrefix = `${objPath}.${process.pid}.${Date.now()}`
+  const vTmp = `${tmpPrefix}.v.tmp`
+  const vtTmp = `${tmpPrefix}.vt.tmp`
+  const fTmp = `${tmpPrefix}.f.tmp`
 
-  for (const section of ALL_SECTIONS) {
-  const blockIdQuadMap = sectionMap.get(section)
-  if (!blockIdQuadMap || blockIdQuadMap.size === 0) continue
-  for (const [blockId, quads] of blockIdQuadMap.entries()) {
-    const baseMatName = blockId.replace('minecraft:', '').replace(/[^a-zA-Z0-9_-]/g, '_')
-    const buckets = new Map()
-    for (const quad of quads) {
-      const colorKey = getQuadColorKey(quad)
-      const textureFile = quad.m2bTextureFile ?? 'atlas.png'
-      const key = `${colorKey}|${textureFile}`
-      if (!buckets.has(key)) buckets.set(key, { colorKey, textureFile, quads: [] })
-      buckets.get(key).quads.push(quad)
-    }
+  const vWriter = createBufferedWriter(vTmp)
+  const vtWriter = createBufferedWriter(vtTmp)
+  const fWriter = createBufferedWriter(fTmp)
 
-    for (const { colorKey, textureFile, quads: bucketQuads } of buckets.values()) {
-      const textureSuffix = textureFile === 'atlas.png' ? '' : `__b_${textureFile.slice(7, 27)}`
-      const textureMatName = baseMatName + textureSuffix
-      const matName = buckets.size > 1 ? `${textureMatName}_c_${colorKey}` : textureMatName
-      const faces = []
-      const seenQuadKeys = new Set()
-
-      for (const quad of bucketQuads) {
-        const dedupeKey = getQuadDedupeKey(quad)
-        if (seenQuadKeys.has(dedupeKey)) continue
-        seenQuadKeys.add(dedupeKey)
-
-        const verts = quad.vertices()
-        if (Number.isFinite(quad.m2bBlockEmission)) {
-          emissives.surfaces.push({section,material:matName,normal:Object.values(getQuadFlatNormal(quad)),
-            weight:quad.m2bBlockEmission,vertices:verts.map(v=>[v.pos.x,v.pos.y,v.pos.z,...[v.texture?.[0]??0,1-(v.texture?.[1]??0)]].map(n=>Number(n.toFixed(6))))})
-        }
-        if (quad.m2bSurface) {
-          const meta = quad.m2bSurface
-          const toUV = p => [p[0], 1 - p[1]]
-          surfaceManifest.surfaces.push({section, material: matName, normal: Object.values(getQuadFlatNormal(quad)), vertices: verts.map((v, i) =>
-            [v.pos.x, v.pos.y, v.pos.z, ...toUV(v.texture ?? [0, 0]), ...toUV(meta.backUV[i]),
-              ...toUV(meta.emissionFrontUV[i]), ...toUV(meta.emissionBackUV[i]), meta.strengthFront, meta.strengthBack]
-              .map(n => Number(n.toFixed(6))))})
-        }
-        const quadVerts = []
-
-        for (const v of verts) {
-          allVertices.push([v.pos.x, v.pos.y, v.pos.z])
-          const vi = allVertices.length
-
-          let u = 0, vv = 0
-          if (v.texture) {
-            u = v.texture[0]
-            vv = 1 - v.texture[1]  // deepslate V=0 在顶部 → OBJ V=0 在底部
-          }
-          allUVs.push([u, vv])
-          const vti = allUVs.length
-
-          const nx = v.normal ? v.normal.x : 0
-          const ny = v.normal ? v.normal.y : 1
-          const nz = v.normal ? v.normal.z : 0
-          const vni = getNormalIndex(nx, ny, nz)
-
-          quadVerts.push({ vi, vti, vni })
-        }
-
-        faces.push([quadVerts[0], quadVerts[1], quadVerts[2]])
-        faces.push([quadVerts[0], quadVerts[2], quadVerts[3]])
-      }
-
-      faceGroups.push({ section, matName, faces, diffuse: getQuadDiffuse(bucketQuads), alpha: getMaterialAlpha(blockId), textureFile })
-    }
-  }
-  }
-
-  for (const [x, y, z] of allVertices) {
-    objLines.push(`v ${x.toFixed(6)} ${y.toFixed(6)} ${z.toFixed(6)}`)
-  }
-  objLines.push('')
-
-  for (const [u, v] of allUVs) {
-    objLines.push(`vt ${u.toFixed(6)} ${v.toFixed(6)}`)
-  }
-  objLines.push('')
-
-  const normalEntries = [...normalMap.entries()].sort((a, b) => a[1] - b[1])
-  for (const [key] of normalEntries) {
-    const [nx, ny, nz] = key.split(',')
-    objLines.push(`vn ${nx} ${ny} ${nz}`)
-  }
-  objLines.push('')
-
+  let vertexCount = 0
+  let uvCount = 0
   let currentSection = null
-  for (const { section, matName, faces, diffuse, alpha, textureFile } of faceGroups) {
-    // 每个分区一个 `o` 对象，Blender 侧据此分子集合（材质名前缀是兜底判据）
-    if (section !== currentSection) {
-      currentSection = section
-      objLines.push(`o ${SECTION_OBJECT_NAMES[section] ?? section}`)
-    }
-    objLines.push(`usemtl ${matName}`)
-    objLines.push(`g ${matName}`)
-    for (const tri of faces) {
-      const faceStr = tri.map(v => `${v.vi}/${v.vti}/${v.vni}`).join(' ')
-      objLines.push(`f ${faceStr}`)
-    }
-    objLines.push('')
+  let isFirstGroup = true
 
-    mtlLines.push('')
-    mtlLines.push(`newmtl ${matName}`)
-    mtlLines.push(`Ka 0.2 0.2 0.2`)
-    mtlLines.push(`Kd ${diffuse[0].toFixed(4)} ${diffuse[1].toFixed(4)} ${diffuse[2].toFixed(4)}`)
-    mtlLines.push(`Ks 0.0 0.0 0.0`)
-    mtlLines.push(`d ${alpha.toFixed(2)}`)
-    mtlLines.push(`illum 1`)
-    mtlLines.push(`map_Kd ${textureFile}`)
+  try {
+    for (const section of ALL_SECTIONS) {
+      const blockIdQuadMap = sectionMap.get(section)
+      if (!blockIdQuadMap || blockIdQuadMap.size === 0) continue
+      for (const [blockId, quads] of blockIdQuadMap.entries()) {
+        const baseMatName = blockId.replace('minecraft:', '').replace(/[^a-zA-Z0-9_-]/g, '_')
+        const buckets = new Map()
+        for (const quad of quads) {
+          const colorKey = getQuadColorKey(quad)
+          const textureFile = quad.m2bTextureFile ?? 'atlas.png'
+          const key = `${colorKey}|${textureFile}`
+          let bucket = buckets.get(key)
+          if (!bucket) {
+            bucket = { colorKey, textureFile, quads: [] }
+            buckets.set(key, bucket)
+          }
+          bucket.quads.push(quad)
+        }
+        // 原始 quads 已拆入 buckets，清空以释放引用
+        quads.length = 0
+        blockIdQuadMap.delete(blockId)
+
+        for (const { colorKey, textureFile, quads: bucketQuads } of buckets.values()) {
+          const textureSuffix = textureFile === 'atlas.png' ? '' : `__b_${textureFile.slice(7, 27)}`
+          const textureMatName = baseMatName + textureSuffix
+          const matName = buckets.size > 1 ? `${textureMatName}_c_${colorKey}` : textureMatName
+          const diffuse = getQuadDiffuse(bucketQuads)
+          const alpha = getMaterialAlpha(blockId)
+
+          if (!isFirstGroup) fWriter.write('\n')
+          isFirstGroup = false
+
+          // 每个分区一个 `o` 对象，Blender 侧据此分子集合（材质名前缀是兜底判据）
+          if (section !== currentSection) {
+            currentSection = section
+            fWriter.write(`o ${SECTION_OBJECT_NAMES[section] ?? section}\n`)
+          }
+          fWriter.write(`usemtl ${matName}\n`)
+          fWriter.write(`g ${matName}\n`)
+
+          const seenQuadKeys = new Set()
+          for (const quad of bucketQuads) {
+            const dedupeKey = getQuadDedupeKey(quad)
+            if (seenQuadKeys.has(dedupeKey)) continue
+            seenQuadKeys.add(dedupeKey)
+
+            const verts = quad.vertices()
+            if (Number.isFinite(quad.m2bBlockEmission)) {
+              emissives.surfaces.push({section,material:matName,normal:Object.values(getQuadFlatNormal(quad)),
+                weight:quad.m2bBlockEmission,vertices:verts.map(v=>[v.pos.x,v.pos.y,v.pos.z,...[v.texture?.[0]??0,1-(v.texture?.[1]??0)]].map(n=>Number(n.toFixed(6))))})
+            }
+            if (quad.m2bSurface) {
+              const meta = quad.m2bSurface
+              const toUV = p => [p[0], 1 - p[1]]
+              surfaceManifest.surfaces.push({section, material: matName, normal: Object.values(getQuadFlatNormal(quad)), vertices: verts.map((v, i) =>
+                [v.pos.x, v.pos.y, v.pos.z, ...toUV(v.texture ?? [0, 0]), ...toUV(meta.backUV[i]),
+                  ...toUV(meta.emissionFrontUV[i]), ...toUV(meta.emissionBackUV[i]), meta.strengthFront, meta.strengthBack]
+                  .map(n => Number(n.toFixed(6))))})
+            }
+
+            const vi = new Array(4)
+            const vti = new Array(4)
+            const vni = new Array(4)
+            for (let k = 0; k < verts.length; k++) {
+              const v = verts[k]
+              vWriter.write(`v ${v.pos.x.toFixed(6)} ${v.pos.y.toFixed(6)} ${v.pos.z.toFixed(6)}\n`)
+              vi[k] = ++vertexCount
+
+              let u = 0, vv = 0
+              if (v.texture) {
+                u = v.texture[0]
+                vv = 1 - v.texture[1]  // deepslate V=0 在顶部 → OBJ V=0 在底部
+              }
+              vtWriter.write(`vt ${u.toFixed(6)} ${vv.toFixed(6)}\n`)
+              vti[k] = ++uvCount
+
+              const nx = v.normal ? v.normal.x : 0
+              const ny = v.normal ? v.normal.y : 1
+              const nz = v.normal ? v.normal.z : 0
+              vni[k] = getNormalIndex(nx, ny, nz)
+            }
+
+            fWriter.write(`f ${vi[0]}/${vti[0]}/${vni[0]} ${vi[1]}/${vti[1]}/${vni[1]} ${vi[2]}/${vti[2]}/${vni[2]}\n`)
+            fWriter.write(`f ${vi[0]}/${vti[0]}/${vni[0]} ${vi[2]}/${vti[2]}/${vni[2]} ${vi[3]}/${vti[3]}/${vni[3]}\n`)
+          }
+
+          bucketQuads.length = 0
+
+          mtlLines.push('')
+          mtlLines.push(`newmtl ${matName}`)
+          mtlLines.push(`Ka 0.2 0.2 0.2`)
+          mtlLines.push(`Kd ${diffuse[0].toFixed(4)} ${diffuse[1].toFixed(4)} ${diffuse[2].toFixed(4)}`)
+          mtlLines.push(`Ks 0.0 0.0 0.0`)
+          mtlLines.push(`d ${alpha.toFixed(2)}`)
+          mtlLines.push(`illum 1`)
+          mtlLines.push(`map_Kd ${textureFile}`)
+        }
+      }
+      sectionMap.delete(section)
+    }
+
+    vWriter.close()
+    vtWriter.close()
+    fWriter.close()
+
+    // 合并为标准 OBJ 顺序：头部 → v → vt → vn → o/usemtl/g/f（与原 serializeObjMtl 逐字节一致）
+    const objFd = fs.openSync(objPath, 'w')
+    try {
+      fs.writeSync(objFd, `# MCBlock Batch OBJ Export\nmtllib ${mtlFileName}\n\n`, null, 'utf8')
+      const copyBuf = Buffer.allocUnsafe(1048576)
+      appendFileToFd(vTmp, objFd, copyBuf)
+      fs.writeSync(objFd, '\n', null, 'utf8')
+      appendFileToFd(vtTmp, objFd, copyBuf)
+      fs.writeSync(objFd, '\n', null, 'utf8')
+
+      const normalEntries = [...normalMap.entries()].sort((a, b) => a[1] - b[1])
+      const vnChunks = []
+      for (const [key] of normalEntries) {
+        const [nx, ny, nz] = key.split(',')
+        vnChunks.push(`vn ${nx} ${ny} ${nz}\n`)
+      }
+      vnChunks.push('\n')
+      fs.writeSync(objFd, vnChunks.join(''), null, 'utf8')
+
+      appendFileToFd(fTmp, objFd, copyBuf)
+    } finally {
+      fs.closeSync(objFd)
+    }
+
+    fs.writeFileSync(mtlPath, mtlLines.join('\n'), 'utf8')
+    return { surfaceManifest }
+  } catch (err) {
+    vWriter.abort()
+    vtWriter.abort()
+    fWriter.abort()
+    throw err
+  } finally {
+    fs.rmSync(vTmp, { force: true })
+    fs.rmSync(vtTmp, { force: true })
+    fs.rmSync(fTmp, { force: true })
   }
-
-  return { obj: objLines.join('\n'), mtl: mtlLines.join('\n'), surfaceManifest }
 }
 
 // ─── 主处理流程 ──────────────────────────────────────────
@@ -2131,8 +2231,19 @@ async function processLitematic(litematicPath, outputDir, resources, sharedAtlas
 
   console.log(`  方块数: ${model.totalBlockCount}, 尺寸: ${model.size.join('×')}`)
 
+  const totalBlockCount = model.totalBlockCount
+  const modelSize = model.size
+  const entityPlaceholders = (model.entities ?? [])
+    .filter(e => !entityHasModel(e.id))
+    .map(e => ({ id: e.id, pos: e.pos, yaw: e.yaw }))
+
   const bannerTextures = new Map()
-  const { quads: allQuads, entityStats } = buildGeometry(model, { ...resources, bannerTextures }, options)
+  const {
+    quads: allQuads,
+    entityStats,
+    autoCulledLargeProjection,
+    preserveAdjacentFaces: effectivePreserveAdjacentFaces,
+  } = buildGeometry(model, { ...resources, bannerTextures }, options)
   if (allQuads.length === 0) {
     console.log(`  ⊘ 无几何体生成，跳过`)
     return false
@@ -2140,8 +2251,14 @@ async function processLitematic(litematicPath, outputDir, resources, sharedAtlas
 
   // 按「分区 → blockId」分组：分区决定 OBJ 里的 `o` 对象，blockId 决定材质
   const emissives = emissiveManifest(model, resources, options)
+  const lanterns = lanternLightingManifest(model, resources, options)
+  // 已完成几何与清单提取，尽早释放原始方块数组以降低超大建筑峰值内存
+  model.blocks.length = 0
+  model = null
+
   const emissionStates = new Map(emissives.blocks.map(b=>[emissiveBlockKey('minecraft:'+b.id,b.position),b.weight]))
   const sectionMap = new Map()
+  const faceCount = allQuads.length
   for (const { quad, blockId: sourceBlockId, section, position } of allQuads) {
     const name = sourceBlockId.replace(/^minecraft:/,'')
     if (emissives.materials[name]) {
@@ -2156,6 +2273,7 @@ async function processLitematic(litematicPath, outputDir, resources, sharedAtlas
     if (!blockIdQuadMap.has(blockId)) blockIdQuadMap.set(blockId, [])
     blockIdQuadMap.get(blockId).push(quad)
   }
+  allQuads.length = 0
 
   const buildingDir = path.join(outputDir, fileName)
   fs.mkdirSync(buildingDir, { recursive: true })
@@ -2180,28 +2298,27 @@ async function processLitematic(litematicPath, outputDir, resources, sharedAtlas
     fs.copyFileSync(litematicPath, localSource)
   }
 
-  const mtlName = `${fileName}.mtl`
-  const { obj, mtl, surfaceManifest } = serializeObjMtl(sectionMap, mtlName, emissives)
-
-  const objPath = path.join(buildingDir, `${fileName}.obj`)
-  const mtlPath = path.join(buildingDir, mtlName)
-  fs.writeFileSync(objPath, obj, 'utf8')
-  fs.writeFileSync(mtlPath, mtl, 'utf8')
-  fs.writeFileSync(path.join(buildingDir, `${fileName}.surfaces.json`), JSON.stringify(surfaceManifest), 'utf8')
-  fs.writeFileSync(path.join(buildingDir, `${fileName}.lanterns.json`), JSON.stringify(lanternLightingManifest(model, resources, options)), 'utf8')
-  fs.writeFileSync(path.join(buildingDir, `${fileName}.emissives.json`), JSON.stringify(emissives), 'utf8')
-  if (Object.values(emissives.materials).some(m=>m.mask)) {
-    fs.copyFileSync(new URL('../assets/emissive-mask.png',import.meta.url),path.join(buildingDir,'emissive-mask.png'))
-  }
-
   let matCount = 0
   const sectionCounts = {}
   for (const [section, map] of sectionMap.entries()) {
     matCount += map.size
     sectionCounts[section] = map.size
   }
+
+  const mtlName = `${fileName}.mtl`
+  const objPath = path.join(buildingDir, `${fileName}.obj`)
+  const mtlPath = path.join(buildingDir, mtlName)
+  const { surfaceManifest } = writeObjMtlStreaming(sectionMap, objPath, mtlPath, mtlName, emissives)
+
+  fs.writeFileSync(path.join(buildingDir, `${fileName}.surfaces.json`), JSON.stringify(surfaceManifest), 'utf8')
+  fs.writeFileSync(path.join(buildingDir, `${fileName}.lanterns.json`), JSON.stringify(lanterns), 'utf8')
+  fs.writeFileSync(path.join(buildingDir, `${fileName}.emissives.json`), JSON.stringify(emissives), 'utf8')
+  if (Object.values(emissives.materials).some(m=>m.mask)) {
+    fs.copyFileSync(new URL('../assets/emissive-mask.png',import.meta.url),path.join(buildingDir,'emissive-mask.png'))
+  }
+
   const skippedTotal = Object.values(entityStats.skipped).reduce((a, b) => a + b, 0)
-  console.log(`  ✓ 导出完成: ${allQuads.length} 个面, ${matCount} 个材质`)
+  console.log(`  ✓ 导出完成: ${faceCount} 个面, ${matCount} 个材质`)
   if (Object.keys(entityStats.built).length > 0) {
     const parts = Object.entries(entityStats.built).map(([k, v]) => `${k}×${v}`)
     console.log(`  · 自带实体: ${parts.join(' ')}`)
@@ -2223,20 +2340,20 @@ async function processLitematic(litematicPath, outputDir, resources, sharedAtlas
     atlas: localAtlas,
     source: localSource,
     litematic: localSource,
-    blockCount: model.totalBlockCount,
-    size: model.size,
-    faceCount: allQuads.length,
+    blockCount: totalBlockCount,
+    size: modelSize,
+    faceCount,
     materialCount: matCount,
     sectionMaterialCounts: sectionCounts,
     sectionObjectNames: SECTION_OBJECT_NAMES,
     entityCounts: entityStats.built,
     entitySkipped: entityStats.skipped,
     // 没有模型的实体（生物等）：Blender 侧按这份坐标建空物体，用户自己放模型
-    entityPlaceholders: (model.entities ?? [])
-      .filter(e => !entityHasModel(e.id))
-      .map(e => ({ id: e.id, pos: e.pos, yaw: e.yaw })),
+    entityPlaceholders,
     unknownPaintingVariants: entityStats.unknownPaintingVariants,
     preserveAdjacentFaces: Boolean(options.preserveAdjacentFaces),
+    effectivePreserveAdjacentFaces,
+    autoCulledLargeProjection,
     sections: options.sections ?? ALL_SECTIONS,
   }
 }
@@ -2317,12 +2434,22 @@ function normalizeCliArgs(args) {
     }
   }
 
+  let preserveAdjacentFacesLimit = DEFAULT_PRESERVE_ADJACENT_FACES_LIMIT
+  if (parsed['preserve-adjacent-faces-limit'] !== undefined) {
+    const rawLimit = Number(parsed['preserve-adjacent-faces-limit'])
+    if (!Number.isInteger(rawLimit) || rawLimit < 0) {
+      throw new Error('--preserve-adjacent-faces-limit 必须为非负整数')
+    }
+    preserveAdjacentFacesLimit = rawLimit
+  }
+
   return [
     parsed.input,
     parsed.output,
     parsed['metadata-json'],
     {
       preserveAdjacentFaces: Boolean(parsed['preserve-adjacent-faces']),
+      preserveAdjacentFacesLimit,
       cullTranslucentOverlap: Boolean(parsed['cull-translucent-overlap']),
       sections,
       probeOnly: Boolean(parsed['probe-only']),
